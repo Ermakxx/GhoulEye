@@ -1,0 +1,147 @@
+package main
+
+import (
+	"image/color"
+	"math"
+	"math/rand"
+
+	"github.com/hajimehoshi/ebiten/v2"
+	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
+	"github.com/hajimehoshi/ebiten/v2/inpututil"
+	"github.com/hajimehoshi/ebiten/v2/vector"
+)
+
+type Game struct {
+	charSprites []*ebiten.Image // кэшированные картинки для каждого символа ASCII
+	time        float64       // счётчик времени для волн ветра и пульсации
+	eyeOffX     float64       // текущий сдвиг зрачка по X
+	eyeOffY     float64       // текущий сдвиг зрачка по Y
+	blink       float64       // степень закрытия века при моргании (от 0 до 1)
+	blinking    bool          // флаг моргает ли глаз щас
+	asciiMode   bool          // режим ASCII-арта из символов (переключается на Space)
+	sceneLayer  *ebiten.Image // полный кадр глаза 1920x1080
+	glowLayer   *ebiten.Image // отдельный слой для неонового свечения (BlendLighter)
+	asciiCanvas *ebiten.Image // уменьшенный холст 384x154 для чтения цветов символов
+	asciiPixels []byte        // буфер пикселей RGBA для ASCII-сетки
+}
+
+func (g *Game) Update() error {
+	// переключение между обычным глазом и цветным ASCII-артом по клавише Space
+	if inpututil.IsKeyJustPressed(ebiten.KeySpace) {
+		g.asciiMode = !g.asciiMode
+	}
+
+	// скорость ветра
+	g.time += 0.045
+
+	// текущие корды мыши
+	mx, my := ebiten.CursorPosition()
+
+	// вектор от центра экрана к курсору
+	dx := float64(mx) - float64(screenWidth)/2
+	dy := float64(my) - float64(screenHeight)/2
+
+	// максимальное смещение зрачка
+	dist := math.Hypot(dx, dy)
+	maxOffset := 60.0
+	if dist > maxOffset {
+		dx = dx / dist * maxOffset
+		dy = dy / dist * maxOffset
+	}
+
+	// плавно двигаем зрачок к мышке (мягкий тягучий взгляд)
+	g.eyeOffX += (dx - g.eyeOffX) * 0.045
+	g.eyeOffY += (dy - g.eyeOffY) * 0.045
+
+	// моргание на ЛКМ
+	if ebiten.IsMouseButtonPressed(ebiten.MouseButtonLeft) && !g.blinking && g.blink == 0 {
+		g.blinking = true
+	}
+	if g.blinking {
+		g.blink += 0.06 // скорость закрытия века
+		if g.blink >= 1.0 {
+			g.blink = 1.0
+			g.blinking = false
+		}
+	} else if g.blink > 0 {
+		g.blink -= 0.05 // скорость открытия века
+		if g.blink < 0 {
+			g.blink = 0
+		}
+	}
+
+	return nil
+}
+
+func (g *Game) Draw(screen *ebiten.Image) {
+	// инициализируем рабочие слои при первом запуске
+	if g.sceneLayer == nil {
+		g.sceneLayer = ebiten.NewImage(screenWidth, screenHeight)
+		g.glowLayer = ebiten.NewImage(screenWidth, screenHeight)
+		g.asciiCanvas = ebiten.NewImage(asciiCols, asciiRows)
+		g.asciiPixels = make([]byte, asciiCols*asciiRows*4)
+		g.asciiMode = true // сразу запускаем в режиме цветного ASCII-арта
+
+		// набор символов от пустоты к плотным знакам кода
+		const chars = ` .':,;Il!i><~+_-?][}{1)(|/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$`
+		g.charSprites = make([]*ebiten.Image, len(chars))
+		for i, ch := range chars {
+			img := ebiten.NewImage(8, 14)
+			ebitenutil.DebugPrintAt(img, string(ch), 1, -1)
+			g.charSprites[i] = img
+		}
+	}
+	g.sceneLayer.Clear()
+	g.glowLayer.Clear()
+
+	// заливка склер (глубокий тёмный фон)
+	g.sceneLayer.Fill(color.RGBA{R: 18, G: 14, B: 16, A: 255})
+
+	cx := float32(screenWidth / 2)  // ЦЕНТР ГЛАЗНИЦЫ ПО X
+	cy := float32(screenHeight / 2) // ЦЕНТР ГЛАЗНИЦЫ ПО Y
+
+	px := cx + float32(g.eyeOffX) // ПОДВИЖНЫЙ ЦЕНТР ЗРАЧКА ПО X (следит за мышкой)
+	py := cy + float32(g.eyeOffY) // ПОДВИЖНЫЙ ЦЕНТР ЗРАЧКА ПО Y (следит за мышкой)
+
+	// ОБЪЁМНАЯ СКЛЕРА (мягкий бордово-коричневый градиент от центра к краям как на фото)
+	for i := 0; i < 22; i++ {
+		r := float32(520 - i*18)
+		vector.FillCircle(g.sceneLayer, cx, cy, r, color.RGBA{R: 4, G: 2, B: 2, A: 11}, true)
+	}
+
+	// КАПИЛЯРЫ (ветвящиеся острые вены от зрачка)
+	rng := rand.New(rand.NewSource(105))
+	for v := 0; v < 12; v++ {
+		angle := float64(v)*(2*math.Pi/12) + (rng.Float64()-0.5)*0.3
+		currX, currY := px, py
+
+		for s := 0; s < 17; s++ {
+			angle += (rng.Float64() - 0.5) * 1.1
+			stepLen := float32(18 + rng.Float64()*22)
+			nextX := currX + stepLen*float32(math.Cos(angle))
+			nextY := currY + stepLen*float32(math.Sin(angle))
+
+			thickness := float32(2.4 - float64(s)*0.11)
+			if thickness < 0.7 {
+				thickness = 0.7
+			}
+
+			if rng.Float64() > 0.18 {
+				vector.StrokeLine(g.sceneLayer, currX, currY, nextX, nextY, thickness, color.RGBA{R: 235, G: 15, B: 15, A: 220}, true)
+			}
+
+			if s > 2 && rng.Float64() < 0.38 {
+				branchAngle := angle + (rng.Float64()-0.5)*1.4
+				bx := nextX + 28*float32(math.Cos(branchAngle))
+				by := nextY + 28*float32(math.Sin(branchAngle))
+				vector.StrokeLine(g.sceneLayer, nextX, nextY, bx, by, thickness*0.65, color.RGBA{R: 210, G: 15, B: 15, A: 170}, true)
+			}
+			currX, currY = nextX, nextY
+		}
+	}
+
+
+		"github.com/hajimehoshi/ebiten/v2"
+	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
+	"github.com/hajimehoshi/ebiten/v2/inpututil"
+	"github.com/hajimehoshi/ebiten/v2/vector"
